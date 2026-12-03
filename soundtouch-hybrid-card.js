@@ -45,12 +45,13 @@ const escapeHtml = (value) =>
     "'": "&#39;"
   }[c]));
 
-// Returns a normalized http(s) URL (relative URLs are resolved against the
-// current origin), or null for anything else (javascript:, data:, etc.).
-const safeUrl = (value) => {
+// Returns a normalized http(s) URL (relative URLs are resolved against `base`,
+// by default the current origin), or null for anything else
+// (javascript:, data:, etc.).
+const safeUrl = (value, base = window.location.origin) => {
   if (typeof value !== "string" || !value) return null;
   try {
-    const u = new URL(value, window.location.origin);
+    const u = new URL(value, base);
     if (u.protocol === "http:" || u.protocol === "https:") return u.href;
   } catch (e) {
     // invalid URL
@@ -70,6 +71,12 @@ const itemSubtitle = (it, group) => {
   if (group.type === "track") return [artists, album].filter(Boolean).join(" · ") || group.single;
   if (group.type === "album") return artists || group.single;
   return group.single;
+};
+
+// Pictogram for a preset without cover: globe for radio / URL streams
+const presetPictogram = (item) => {
+  const type = String((item && item.type) || "").toLowerCase();
+  return type === "radio" || type === "custom_url" ? GLOBE_ICON : NOTE_ICON;
 };
 
 const itemImage = (it) => {
@@ -95,6 +102,7 @@ class SoundtouchHybridCard extends HTMLElement {
       throw new Error("bose_url is required (e.g. the Bose add-on's ingress path)");
     }
     this._config = config;
+    this._boseBase = null;
     this._speakers = config.speakers || {};
     this._activeIndex = 0;
     this._devices = [];
@@ -103,6 +111,7 @@ class SoundtouchHybridCard extends HTMLElement {
     this._interacting = false;
     this._likedIds = {};
     this._likePending = {};
+    this._likeError = {};
 
     if (!this.shadowRoot) {
       this.attachShadow({ mode: "open" });
@@ -136,6 +145,30 @@ class SoundtouchHybridCard extends HTMLElement {
 
   // ---------- Backend communication ----------
 
+  // Images delivered by the Hybrid app (cover art, preset images) may be
+  // relative to the Hybrid app, not to Home Assistant. Resolve them against
+  // the configured bose_url.
+  _boseBaseUrl() {
+    if (!this._boseBase) {
+      try {
+        this._boseBase = new URL(this._config.bose_url.replace(/\/$/, "") + "/", window.location.origin).href;
+      } catch (e) {
+        this._boseBase = window.location.origin + "/";
+      }
+    }
+    return this._boseBase;
+  }
+
+  // Resolves an image address delivered by the Hybrid app. Paths such as
+  // "/api/manager/proxy_image?..." are meant relative to the Hybrid app itself,
+  // so they are kept below the configured bose_url (this matters when bose_url
+  // is a Home Assistant ingress path). Absolute http(s) URLs are used as is.
+  _boseImageUrl(value) {
+    if (typeof value !== "string") return null;
+    const rel = /^\/(?!\/)/.test(value) ? value.slice(1) : value;
+    return safeUrl(rel, this._boseBaseUrl());
+  }
+
   async _boseFetch(path, options) {
     const base = this._config.bose_url.replace(/\/$/, "");
     return fetch(`${base}/${path}`, options);
@@ -147,11 +180,15 @@ class SoundtouchHybridCard extends HTMLElement {
       console.warn("soundtouch-hybrid-card: mass_url not configured, cannot set favorite");
       return Promise.resolve();
     }
-    return fetch(`${base}/api`, {
+    const res = await fetch(`${base}/api`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message_id: "1", command, args })
     });
+    if (!res.ok) {
+      console.warn(`soundtouch-hybrid-card: Music Assistant answered ${res.status} for ${command}`);
+    }
+    return res;
   }
 
   async _loadStatus() {
@@ -245,20 +282,83 @@ class SoundtouchHybridCard extends HTMLElement {
     return (state && state.attributes && state.attributes.media_content_id) || null;
   }
 
-  // Returns true if Music Assistant accepted the request
+  // Identifies the current song, used to remember which song was liked.
+  // Falls back to title + artist if the entity exposes no media_content_id.
+  _likeKey(deviceName) {
+    const id = this._currentMediaId(deviceName);
+    if (id) return id;
+    const dev = this._devices.find((x) => x.name === deviceName);
+    return dev && dev.track ? `${dev.track}|${dev.artist || ""}` : null;
+  }
+
+  // The Music Assistant integration creates a "Favorite current song" button
+  // for every player. Find the one that belongs to the given media player.
+  _favoriteButtonFor(entityId) {
+    const hass = this._hass;
+    if (!hass || !entityId) return null;
+    const registry = hass.entities || {};
+    const deviceId = registry[entityId] && registry[entityId].device_id;
+    if (deviceId) {
+      for (const [id, entry] of Object.entries(registry)) {
+        if (id.startsWith("button.") && entry.device_id === deviceId &&
+            (entry.translation_key === "favorite_now_playing" || /favorite|favourite/i.test(id))) {
+          return id;
+        }
+      }
+    }
+    // Naming convention fallback: button.<player>_favorite_current_song
+    const guess = `button.${entityId.split(".")[1]}_favorite_current_song`;
+    return hass.states && hass.states[guess] ? guess : null;
+  }
+
+  // Returns true if the song was added. Throws if the request failed.
   async _addFavorite(deviceName) {
+    const entityId = this._speakers[deviceName];
+    if (!entityId || !this._hass) return false;
+
+    // Preferred: press the button entity through Home Assistant
+    // (no extra URL, no CORS, no separate login).
+    const button = this._favoriteButtonFor(entityId);
+    if (button) {
+      await this._hass.callService("button", "press", {}, { entity_id: button });
+      return true;
+    }
+
+    // Fallback: talk to the Music Assistant API directly (needs mass_url)
     const mediaId = this._currentMediaId(deviceName);
     if (!mediaId) {
-      console.warn("soundtouch-hybrid-card: no media_content_id found for", deviceName);
+      console.warn("soundtouch-hybrid-card: no favorite button and no media_content_id found for", deviceName);
       return false;
     }
     const res = await this._massFetch("music/favorites/add_item", { item: mediaId });
     return !!(res && res.ok);
   }
 
+  // Shuffle state / support as reported by the speaker's media player entity
+  _shuffleInfo(deviceName) {
+    const entityId = this._speakers[deviceName];
+    const state = entityId && this._hass && this._hass.states[entityId];
+    if (!state) return { supported: false, on: false };
+    const attrs = state.attributes || {};
+    const SHUFFLE_SET = 32768; // MediaPlayerEntityFeature.SHUFFLE_SET
+    const supported = attrs.supported_features === undefined || (attrs.supported_features & SHUFFLE_SET) !== 0;
+    return { supported, on: !!attrs.shuffle };
+  }
+
+  async _toggleShuffle(deviceName) {
+    const entityId = this._speakers[deviceName];
+    if (!entityId || !this._hass) return;
+    const { on } = this._shuffleInfo(deviceName);
+    try {
+      await this._hass.callService("media_player", "shuffle_set", { shuffle: !on }, { entity_id: entityId });
+    } catch (e) {
+      console.warn("soundtouch-hybrid-card: could not change shuffle mode", e);
+    }
+  }
+
   _isLiked(deviceName) {
-    const mediaId = this._currentMediaId(deviceName);
-    return !!mediaId && this._likedIds[deviceName] === mediaId;
+    const key = this._likeKey(deviceName);
+    return !!key && this._likedIds[deviceName] === key;
   }
 
   // ---------- UI ----------
@@ -507,14 +607,22 @@ class SoundtouchHybridCard extends HTMLElement {
     const cells = nums.map(n => {
       const active = d.activePreset === n;
       const item = this._presetMap[d.ip + "_" + n] || this._presetMap["_" + n];
-      const hasImage = !!(item && item.image && item.image !== "custom_url" && safeUrl(item.image));
+      const hasImage = !!(item && item.image && item.image !== "custom_url" && this._boseImageUrl(item.image));
       // The image URL is NOT interpolated here; it is assigned via the DOM
-      // property in _applyImages() after rendering.
-      const inner = hasImage
-        ? `<img class="preset-img" data-n="${n}" alt="">
-           <span class="preset-num-badge">${n}</span>`
-        : `<span class="preset-num-fallback">${n}</span>`;
-      return `<button class="preset ${hasImage ? "" : "preset-empty"} ${active ? "active" : ""}" data-preset="${n}">${inner}</button>`;
+      // property in _applyPresetImages() after rendering.
+      let inner;
+      if (hasImage) {
+        inner = `<img class="preset-img" data-n="${n}" alt="">
+           <span class="preset-num-badge">${n}</span>`;
+      } else if (item) {
+        // Assigned preset without a usable cover: show a pictogram like the
+        // Hybrid app does (globe for radio/URL streams, note for the rest)
+        inner = `<span class="preset-picto">${presetPictogram(item)}</span>
+           <span class="preset-num-badge">${n}</span>`;
+      } else {
+        inner = `<span class="preset-num-fallback">${n}</span>`;
+      }
+      return `<button class="preset ${item ? "" : "preset-empty"} ${active ? "active" : ""}" data-preset="${n}">${inner}</button>`;
     }).join("");
     return `<div class="presets ${extraClass || ""}">${cells}</div>`;
   }
@@ -541,7 +649,7 @@ class SoundtouchHybridCard extends HTMLElement {
     }
 
     const isStandby = d.isStandby;
-    const artUrl = d.art && d.art !== "custom_url" ? safeUrl(d.art) : null;
+    const artUrl = d.art && d.art !== "custom_url" ? this._boseImageUrl(d.art) : null;
     const hasArt = !!artUrl;
     const showHeart = !!this._speakers[d.name];
     const volume = toNumber(d.volume);
@@ -595,10 +703,15 @@ class SoundtouchHybridCard extends HTMLElement {
             <span class="track">${isStandby ? "Off" : escapeHtml(d.track || d.source || "")}</span>
             <div class="title-actions">
               ${showHeart ? `<button class="search-btn" title="Search music">${SEARCH_ICON}</button>` : ""}
+              ${showHeart && !isStandby && this._shuffleInfo(d.name).supported ? (() => {
+                const on = this._shuffleInfo(d.name).on;
+                return `<button class="shuffle-btn ${on ? "on" : ""}" aria-pressed="${on}" title="${on ? "Shuffle on" : "Shuffle off"}">${SHUFFLE_ICON}</button>`;
+              })() : ""}
               ${showHeart && !isStandby ? (() => {
                 const liked = this._isLiked(d.name);
                 const pending = !!this._likePending[d.name];
-                return `<button class="heart ${liked ? "liked" : ""} ${pending ? "pending" : ""}" title="${liked ? "Added to favorites" : "Add to favorites"}">${liked ? HEART_FILLED_ICON : HEART_OUTLINE_ICON}</button>`;
+                const failed = !!this._likeError[d.name];
+                return `<button class="heart ${liked ? "liked" : ""} ${pending ? "pending" : ""} ${failed ? "error" : ""}" title="${failed ? "Could not add to favorites" : liked ? "Added to favorites" : "Add to favorites"}">${liked ? HEART_FILLED_ICON : HEART_OUTLINE_ICON}</button>`;
               })() : ""}
             </div>
           </div>
@@ -648,13 +761,18 @@ class SoundtouchHybridCard extends HTMLElement {
     this._cardEl.querySelectorAll("img.preset-img").forEach((img) => {
       const n = img.dataset.n;
       const item = this._presetMap[d.ip + "_" + n] || this._presetMap["_" + n];
-      const url = safeUrl(item && item.image);
+      const url = this._boseImageUrl(item && item.image);
       if (!url) {
         img.remove();
         return;
       }
       img.addEventListener("error", () => {
-        img.style.display = "none";
+        console.warn("soundtouch-hybrid-card: could not load preset image", url);
+        // Cover could not be loaded: fall back to the pictogram
+        const picto = document.createElement("span");
+        picto.className = "preset-picto";
+        picto.innerHTML = presetPictogram(item);
+        img.replaceWith(picto);
       });
       img.src = url;
     });
@@ -670,6 +788,9 @@ class SoundtouchHybridCard extends HTMLElement {
     const searchBtn = this._cardEl.querySelector(".search-btn");
     if (searchBtn) searchBtn.onclick = () => this._openSearch(d.name);
 
+    const shuffleBtn = this._cardEl.querySelector(".shuffle-btn");
+    if (shuffleBtn) shuffleBtn.onclick = () => this._toggleShuffle(d.name);
+
     const heart = this._cardEl.querySelector(".heart");
     if (heart) {
       heart.onclick = async () => {
@@ -679,19 +800,25 @@ class SoundtouchHybridCard extends HTMLElement {
 
         // The card re-renders regularly, so the state lives on the card,
         // not on the button element.
-        const mediaId = this._currentMediaId(name);
+        const key = this._likeKey(name);
         this._likePending[name] = true;
+        this._likeError[name] = false;
         this._render();
+        let ok = false;
         try {
-          if (await this._addFavorite(name)) {
-            this._likedIds[name] = mediaId;
-          }
+          ok = await this._addFavorite(name);
         } catch (e) {
           console.error("soundtouch-hybrid-card: could not add favorite", e);
-        } finally {
-          this._likePending[name] = false;
-          this._render();
         }
+        if (ok) {
+          this._likedIds[name] = key;
+        } else {
+          // Show the failure briefly instead of failing silently
+          this._likeError[name] = true;
+          setTimeout(() => { this._likeError[name] = false; this._render(); }, 3000);
+        }
+        this._likePending[name] = false;
+        this._render();
       };
     }
 
@@ -997,6 +1124,14 @@ const POWER_ICON = `<svg viewBox="0 0 24 24" fill="currentColor">
   <path d="M13 3h-2v10h2V3zm4.83 2.17l-1.42 1.42C17.99 7.86 19 9.81 19 12c0 3.87-3.13 7-7 7s-7-3.13-7-7c0-2.19 1.01-4.14 2.58-5.42L6.17 5.17C4.23 6.82 3 9.26 3 12c0 4.97 4.03 9 9 9s9-4.03 9-9c0-2.74-1.23-5.18-3.17-6.83z"/>
 </svg>`;
 
+const SHUFFLE_ICON = `<svg viewBox="0 0 24 24" fill="currentColor">
+  <path d="M10.59 9.17 5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/>
+</svg>`;
+
+const GLOBE_ICON = `<svg viewBox="0 0 24 24" fill="currentColor">
+  <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/>
+</svg>`;
+
 const SEARCH_ICON = `<svg viewBox="0 0 24 24" fill="currentColor">
   <path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>
 </svg>`;
@@ -1281,7 +1416,8 @@ const CARD_CSS = `
   align-items: center;
   flex-shrink: 0;
 }
-.search-btn {
+.search-btn,
+.shuffle-btn {
   background: none;
   border: none;
   color: inherit;
@@ -1294,16 +1430,27 @@ const CARD_CSS = `
   align-items: center;
   justify-content: center;
 }
-.search-btn svg {
+.search-btn svg,
+.shuffle-btn svg {
   width: 24px;
   height: 24px;
 }
-.card.has-bg-art .search-btn {
+.card.has-bg-art .search-btn,
+.card.has-bg-art .shuffle-btn:not(.on) {
   color: #fff;
+}
+.shuffle-btn:not(.on) { opacity: 0.55; }
+.shuffle-btn.on,
+.card.has-bg-art .shuffle-btn.on {
+  color: var(--accent-color, #2ecc71);
 }
 .heart.pending {
   opacity: 0.5;
   cursor: default;
+}
+.heart.error,
+.card.has-bg-art .heart.error {
+  color: var(--error-color, #e74c3c);
 }
 .heart.liked {
   color: #e74c3c;
@@ -1394,6 +1541,16 @@ const CARD_CSS = `
   border-radius: 3px;
   z-index: 2;
 }
+.preset-picto {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.75;
+}
+.preset-picto svg { width: 55%; height: 55%; }
+.card.has-bg-art .preset-picto { color: #fff; }
 .preset-num-fallback {
   display: flex;
   align-items: center;
