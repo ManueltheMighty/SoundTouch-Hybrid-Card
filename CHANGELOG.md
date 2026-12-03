@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0]
+
+### Added
+- Shuffle button next to the search and favorite buttons. It toggles shuffle on the speaker's Music Assistant player.
+- Presets that are assigned but have no cover (or whose cover fails to load) now show a pictogram, like the Hybrid app: a note for playlists/albums/tracks and a globe for radio and URL streams.
+
+### Fixed
+- The favorite button now uses the "Favorite current song" button entity of the Music Assistant integration, so it works without `mass_url` and without CORS or login issues. The Music Assistant API is only used as a fallback.
+- The favorite button now shows a brief error state when adding a favorite fails, instead of failing silently.
+- Image addresses delivered by the Hybrid app, such as `/api/manager/proxy_image?...`, are now resolved below the configured `bose_url` instead of the Home Assistant address. Preset images and the current cover are displayed again, also when `bose_url` is an ingress path.
+  
 ## [1.2.0]
 
 ### Added
