@@ -102,6 +102,9 @@ class SoundtouchHybridCard extends HTMLElement {
       throw new Error("bose_url is required (e.g. the Bose add-on's ingress path)");
     }
     this._config = config;
+    // Only a validated number ever reaches the stylesheet
+    const maxWidth = this._maxWidthPx();
+    this.style.setProperty("--sth-max-width", maxWidth ? `${maxWidth}px` : "none");
     this._boseBase = null;
     this._speakers = config.speakers || {};
     this._activeIndex = 0;
@@ -127,8 +130,19 @@ class SoundtouchHybridCard extends HTMLElement {
     if (this._devices.length && !this._interacting) this._render();
   }
 
+  // Height in the masonry view (1 = 50px). The card is square by default.
   getCardSize() {
-    return 5;
+    const width = Math.min(this.offsetWidth || 360, this._maxWidthPx() || Infinity);
+    return Math.max(4, Math.ceil(width / 50));
+  }
+
+  // Configured maximum width in px, or 0 for "no limit"
+  _maxWidthPx() {
+    const mw = this._config ? this._config.max_width : undefined;
+    if (mw === undefined || mw === null || mw === "") return 480;
+    const n = Number(mw);
+    if (!Number.isFinite(n) || n < 0) return 480; // invalid value: use the default
+    return n; // 0 = no limit
   }
 
   connectedCallback() {
@@ -994,7 +1008,7 @@ class SoundtouchHybridCardEditor extends HTMLElement {
       <style>
         .field { margin-bottom: 14px; padding: 0 16px; }
         label { display:block; font-size: 0.85em; margin-bottom: 4px; color: var(--secondary-text-color); }
-        input[type=text] {
+        input[type=text], input[type=number] {
           width: 100%; box-sizing: border-box; padding: 8px; border-radius: 4px;
           border: 1px solid var(--divider-color, #ccc);
           background: var(--card-background-color, #fff);
@@ -1029,6 +1043,11 @@ class SoundtouchHybridCardEditor extends HTMLElement {
         <div class="hint">Only needed if the search popup cannot find the Music Assistant integration on its own</div>
       </div>
       <div class="field">
+        <label>Maximum card width in px (optional)</label>
+        <input type="number" id="max_width" min="0" step="10" value="${escapeHtml(this._config.max_width ?? "")}" placeholder="480">
+        <div class="hint">Keeps the card from growing too large in panel views. Leave empty for 480, enter 0 for no limit</div>
+      </div>
+      <div class="field">
         <label>Speaker mapping (Bose name → Home Assistant entity)</label>
         <div id="speakers-list"></div>
         <button type="button" class="add-btn">+ Add speaker</button>
@@ -1041,6 +1060,13 @@ class SoundtouchHybridCardEditor extends HTMLElement {
     });
     this.querySelector("#mass_url").addEventListener("change", (e) => {
       this._config.mass_url = e.target.value;
+      this._fireChanged();
+    });
+    this.querySelector("#max_width").addEventListener("change", (e) => {
+      const raw = e.target.value.trim();
+      const n = Number(raw);
+      if (raw !== "" && Number.isFinite(n) && n >= 0) this._config.max_width = n;
+      else delete this._config.max_width;
       this._fireChanged();
     });
     this.querySelector("#mass_config_entry_id").addEventListener("change", (e) => {
@@ -1296,29 +1322,45 @@ const CARD_CSS = `
 /* ---------- Card ---------- */
 :host {
   display: block;
-  position: relative;
   width: 100%;
-}
-:host::before {
-  content: "";
-  display: block;
-  padding-top: 100%;
+  /* In a panel view (or any wide container) the card would otherwise become
+     huge. Configurable with the max_width option (0 = no limit). */
+  max-width: var(--sth-max-width, 480px);
+  margin-inline: auto;
+  /* Sizes inside the card follow the card's own width (container query units) */
+  container-type: inline-size;
 }
 .card {
-  position: absolute;
-  inset: 0;
+  /* Fallbacks for browsers without container query units */
+  --sth-btn: 48px;
+  --sth-icon-btn: 44px;
+  --sth-pad: 16px;
+  position: relative;
+  width: 100%;
+  /* Square by default, but never smaller than its content: with overflow
+     "clip" (not a scroll container) the browser lets the content raise the
+     minimum height, so very narrow cards grow taller instead of cutting off
+     the volume slider. */
   aspect-ratio: 1 / 1;
   border-radius: var(--ha-card-border-radius, 12px);
   background: var(--card-background-color, #181818);
   background-size: cover;
   background-position: center;
   color: var(--primary-text-color, #e0e0e0);
-  padding: 16px;
+  padding: var(--sth-pad);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  overflow: clip;
   box-sizing: border-box;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+@supports (width: 1cqw) {
+  .card {
+    --sth-btn: clamp(36px, 13cqw, 60px);        /* transport buttons */
+    --sth-icon-btn: clamp(44px, 12.5cqw, 56px); /* search, shuffle, heart */
+    --sth-pad: clamp(10px, 4.2cqw, 20px);
+  }
 }
 .card.has-bg-art::before {
   content: "";
@@ -1401,15 +1443,15 @@ const CARD_CSS = `
   cursor: pointer;
   padding: 0;
   flex-shrink: 0;
-  width: 36px;
-  height: 36px;
+  width: var(--sth-icon-btn);
+  height: var(--sth-icon-btn);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .heart svg {
-  width: 24px;
-  height: 24px;
+  width: 64%;
+  height: 64%;
 }
 .title-actions {
   display: flex;
@@ -1424,16 +1466,16 @@ const CARD_CSS = `
   cursor: pointer;
   padding: 0;
   flex-shrink: 0;
-  width: 36px;
-  height: 36px;
+  width: var(--sth-icon-btn);
+  height: var(--sth-icon-btn);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 .search-btn svg,
 .shuffle-btn svg {
-  width: 24px;
-  height: 24px;
+  width: 64%;
+  height: 64%;
 }
 .card.has-bg-art .search-btn,
 .card.has-bg-art .shuffle-btn:not(.on) {
@@ -1461,9 +1503,31 @@ const CARD_CSS = `
 }
 .controls {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(5, var(--sth-btn));
+  justify-content: space-between;
   gap: 6px;
   margin-bottom: 10px;
+}
+.master-badge,
+.resume-badge {
+  grid-column: 1 / -1;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-align: center;
+  text-transform: uppercase;
+}
+.master-badge {
+  color: #b07cc6;
+  background: rgba(155, 89, 182, 0.15);
+  border: 1px solid rgba(155, 89, 182, 0.35);
+}
+.resume-badge {
+  color: #e0b81a;
+  background: rgba(241, 196, 15, 0.15);
+  border: 1px solid rgba(241, 196, 15, 0.35);
 }
 .btn {
   aspect-ratio: 1 / 1;
@@ -1472,6 +1536,7 @@ const CARD_CSS = `
   background: var(--secondary-background-color, rgba(128,128,128,0.12));
   color: inherit;
   font-size: 1.7rem;
+  font-size: calc(var(--sth-btn) * 0.46); /* symbols scale with the button */
   line-height: 1;
   cursor: pointer;
   display: flex;
