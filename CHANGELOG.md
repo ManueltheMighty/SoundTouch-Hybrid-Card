@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0]
+
+### Added
+- New option `max_width` (also in the visual editor) limiting the card width, default 480 px, `0` for no limit. The card is centered, so it no longer becomes huge in panel views.
+
+### Changed
+- Buttons, symbols and spacing now scale with the width of the card. The transport buttons are smaller (36–60 px); the search, shuffle and favorite buttons are bigger (44–56 px) and easier to tap.
+- The square shape is now a minimum: very narrow cards grow taller instead of cutting off the volume sliders.
+- The "GROUP MASTER" and "Resuming" notices are styled as their own row.
+  
 ## [1.3.0]
 
 ### Added
