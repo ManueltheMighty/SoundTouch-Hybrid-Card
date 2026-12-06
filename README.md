@@ -53,6 +53,7 @@ speakers:
 | `bose_url`  |    Yes   | Ingress path of the Bose SoundTouch Hybrid add-on, or a full external URL (e.g. `http://192.168.1.50:8080`), if the add-on isn't reachable via HA ingress |
 | `mass_url`  |    No    | Ingress path or external URL of Music Assistant. Only needed if you want to use the favorite button                                                |
 | `speakers`  |    No    | Maps the speaker names from the Bose app to the matching Home Assistant `media_player` entities. Only needed for the favorite button              |
+| `max_width` |    No    | Maximum card width in px. Default `480`, `0` for no limit. Useful in panel views, where the card would otherwise fill the whole width |
 
 ### Finding the ingress path
 
