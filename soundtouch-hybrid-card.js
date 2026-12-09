@@ -401,9 +401,19 @@ class SoundtouchHybridCard extends HTMLElement {
         <div class="dlg-head">
           <input type="search" class="dlg-input" placeholder="Search songs, albums, artists…"
                  autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+          <span class="dlg-head-title" hidden>Playlists</span>
           <button type="button" class="dlg-close" aria-label="Close">${CLOSE_ICON}</button>
         </div>
+        <div class="dlg-tabs" role="tablist" hidden>
+          <button type="button" class="dlg-tab active" role="tab" aria-selected="true" data-tab="search">Search</button>
+          <button type="button" class="dlg-tab" role="tab" aria-selected="false" data-tab="playlists">Playlists</button>
+        </div>
         <div class="dlg-target"></div>
+        <div class="dlg-addto" hidden>
+          <label for="dlg-addto-select">Add songs to</label>
+          <select class="dlg-addto-select" id="dlg-addto-select"></select>
+        </div>
+        <div class="dlg-notice" hidden></div>
         <div class="dlg-body"></div>
       </div>`;
     this.shadowRoot.appendChild(dlg);
@@ -415,6 +425,31 @@ class SoundtouchHybridCard extends HTMLElement {
     this._searchSeq = 0;
     this._searchTimer = null;
     this._searchLastQuery = "";
+    this._lastSearchData = null;
+
+    // playlist state
+    this._tab = "search";
+    this._playlists = null;
+    this._playlistsError = null;
+    this._playlistsLoading = null;
+    this._targetPlaylist = null;
+    this._addedKeys = new Set();
+    this._plTracks = new Map();
+    this._plView = null;
+    this._plSeq = 0;
+    this._noticeTimer = null;
+    this._headTitle = dlg.querySelector(".dlg-head-title");
+    this._searchTabs = dlg.querySelector(".dlg-tabs");
+    this._addToWrap = dlg.querySelector(".dlg-addto");
+    this._addToSelect = dlg.querySelector(".dlg-addto-select");
+    this._noticeEl = dlg.querySelector(".dlg-notice");
+    dlg.querySelectorAll(".dlg-tab").forEach((b) =>
+      b.addEventListener("click", () => this._setTab(b.dataset.tab)));
+    this._addToSelect.addEventListener("change", () => {
+      const pl = (this._playlists || []).find((x) => String(x.item_id) === this._addToSelect.value);
+      this._targetPlaylist = pl || null;
+      if (this._lastSearchData) this._renderSearchResults(this._lastSearchData);
+    });
 
     dlg.querySelector(".dlg-close").addEventListener("click", () => this._closeSearch());
     // Click on the backdrop (the dialog element itself) closes the popup
@@ -424,6 +459,7 @@ class SoundtouchHybridCard extends HTMLElement {
       const q = this._searchInput.value.trim();
       if (q.length < 2) {
         this._searchSeq++;
+        this._lastSearchData = null;
         this._setSearchStatus("Type at least 2 characters to search.");
         return;
       }
@@ -442,6 +478,9 @@ class SoundtouchHybridCard extends HTMLElement {
   _openSearch(speakerName) {
     this._searchTarget = speakerName;
     this._searchTargetEl.textContent = `Play on ${speakerName}`;
+    this._searchTabs.hidden = !this._playlistsEnabled();
+    this._setTab("search");
+    if (this._playlistsEnabled()) this._loadPlaylists();
     if (typeof this._searchDlg.showModal === "function") {
       if (!this._searchDlg.open) this._searchDlg.showModal();
     } else {
@@ -456,6 +495,7 @@ class SoundtouchHybridCard extends HTMLElement {
   _closeSearch() {
     clearTimeout(this._searchTimer);
     this._searchSeq++;
+    this._hideNotice();
     if (typeof this._searchDlg.close === "function") {
       if (this._searchDlg.open) this._searchDlg.close();
     } else {
@@ -463,12 +503,364 @@ class SoundtouchHybridCard extends HTMLElement {
     }
   }
 
-  _setSearchStatus(text, isError = false) {
-    this._searchBody.replaceChildren();
+  _statusEl(text, isError = false) {
     const el = document.createElement("div");
     el.className = "dlg-status" + (isError ? " error" : "");
     el.textContent = text;
-    this._searchBody.appendChild(el);
+    return el;
+  }
+
+  _setSearchStatus(text, isError = false) {
+    this._searchBody.replaceChildren(this._statusEl(text, isError));
+  }
+
+  _showNotice(text, isError = false) {
+    clearTimeout(this._noticeTimer);
+    this._noticeEl.textContent = text;
+    this._noticeEl.classList.toggle("error", isError);
+    this._noticeEl.hidden = false;
+    this._noticeTimer = setTimeout(() => this._hideNotice(), 6000);
+  }
+
+  _hideNotice() {
+    clearTimeout(this._noticeTimer);
+    if (this._noticeEl) this._noticeEl.hidden = true;
+  }
+
+  // ---------- Playlists (Music Assistant API, needs mass_url) ----------
+
+  _playlistsEnabled() {
+    return !!(this._config && this._config.mass_url);
+  }
+
+  _userError(message, extra = {}) {
+    const e = new Error(message);
+    e.userMessage = message;
+    return Object.assign(e, extra);
+  }
+
+  // Calls a Music Assistant API command and returns the parsed result.
+  // Errors carry a message that is safe to show to the user.
+  async _massJson(command, args) {
+    let res;
+    try {
+      res = await this._massFetch(command, args);
+    } catch (e) {
+      throw this._userError("Could not reach Music Assistant. Check mass_url (a direct address also needs CORS to be allowed).", { network: true });
+    }
+    if (!res) throw this._userError("mass_url is not configured.", { network: true });
+    if (res.status === 401 || res.status === 403) {
+      throw this._userError(`Music Assistant requires a login (HTTP ${res.status}). Use the ingress path of Music Assistant as mass_url. The card does not store access tokens.`, { authError: true });
+    }
+    let body = null;
+    try { body = await res.json(); } catch (e) { /* no JSON body */ }
+    if (!res.ok) {
+      const detail = body && (body.details || body.error || body.message);
+      throw this._userError(`Music Assistant answered ${res.status}${detail ? `: ${String(detail).slice(0, 160)}` : ""}`);
+    }
+    return body;
+  }
+
+  async _loadPlaylists(force = false) {
+    if (!this._playlistsEnabled()) return;
+    if (this._playlists && !force) return;
+    if (this._playlistsLoading) return this._playlistsLoading;
+    this._playlistsLoading = (async () => {
+      try {
+        const data = await this._massJson("music/playlists/library_items", { limit: 500 });
+        const list = Array.isArray(data) ? data : data && Array.isArray(data.items) ? data.items : [];
+        this._playlists = list
+          .filter((pl) => pl && pl.item_id !== undefined && pl.item_id !== null && typeof pl.name === "string")
+          .sort((a, b) => a.name.localeCompare(b.name));
+        this._playlistsError = null;
+      } catch (e) {
+        console.error("soundtouch-hybrid-card: could not load playlists", e);
+        this._playlists = null;
+        this._playlistsError = e.userMessage || "Could not load the playlists.";
+      } finally {
+        this._playlistsLoading = null;
+        this._refreshAddTo();
+        if (this._tab === "playlists" && !this._plView) this._renderPlaylistsView();
+      }
+    })();
+    return this._playlistsLoading;
+  }
+
+  // "Add songs to" selector in the search tab
+  _refreshAddTo() {
+    const show = this._playlistsEnabled() && this._tab === "search" && !!this._playlists;
+    this._addToWrap.hidden = !show;
+    if (!show) return;
+    const sel = this._addToSelect;
+    const editable = this._playlists.filter((pl) => pl.is_editable !== false);
+    sel.replaceChildren(new Option("Choose a playlist…", ""));
+    for (const pl of editable) sel.add(new Option(pl.name, String(pl.item_id)));
+    const keep = this._targetPlaylist &&
+      editable.find((pl) => String(pl.item_id) === String(this._targetPlaylist.item_id));
+    this._targetPlaylist = keep || null;
+    sel.value = keep ? String(keep.item_id) : "";
+  }
+
+  _setTab(tab) {
+    this._tab = tab;
+    this._searchDlg.classList.toggle("mode-playlists", tab === "playlists");
+    this._searchDlg.querySelectorAll(".dlg-tab").forEach((b) => {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
+    this._searchInput.hidden = tab !== "search";
+    this._headTitle.hidden = tab === "search";
+    this._hideNotice();
+    this._refreshAddTo();
+    if (tab === "search") {
+      if (this._lastSearchData) this._renderSearchResults(this._lastSearchData);
+      else this._setSearchStatus("Search your music library and streaming services.");
+      requestAnimationFrame(() => this._searchInput.focus());
+    } else {
+      this._renderPlaylistsView();
+      this._loadPlaylists();
+    }
+  }
+
+  _buildThumb(it) {
+    const thumb = document.createElement("span");
+    thumb.className = "res-thumb";
+    const imgUrl = itemImage(it);
+    if (imgUrl) {
+      const img = document.createElement("img");
+      img.alt = "";
+      img.loading = "lazy";
+      img.addEventListener("error", () => { img.remove(); thumb.innerHTML = NOTE_ICON; });
+      img.src = imgUrl;
+      thumb.appendChild(img);
+    } else {
+      thumb.innerHTML = NOTE_ICON;
+    }
+    return thumb;
+  }
+
+  _buildTextBlock(title, subtitle) {
+    const text = document.createElement("span");
+    text.className = "res-text";
+    const t = document.createElement("span");
+    t.className = "res-title";
+    t.textContent = title;
+    const sub = document.createElement("span");
+    sub.className = "res-sub";
+    sub.textContent = subtitle;
+    text.append(t, sub);
+    return text;
+  }
+
+  _useAsTarget(pl) {
+    this._targetPlaylist = pl;
+    this._setTab("search");
+    this._showNotice(`Adding songs to “${pl.name}”. Search for a song and tap +.`);
+  }
+
+  _renderPlaylistsView() {
+    this._plView = null;
+    this._plSeq++;
+    const body = this._searchBody;
+    body.replaceChildren();
+
+    const form = document.createElement("form");
+    form.className = "dlg-create";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "dlg-create-input";
+    input.placeholder = "New playlist name";
+    input.maxLength = 100;
+    input.autocomplete = "off";
+    input.setAttribute("aria-label", "New playlist name");
+    const btn = document.createElement("button");
+    btn.type = "submit";
+    btn.className = "dlg-btn";
+    btn.textContent = "Create";
+    form.append(input, btn);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = input.value.trim().slice(0, 100);
+      if (!name) return;
+      btn.disabled = true;
+      try {
+        const created = await this._createPlaylist(name);
+        if (created) this._targetPlaylist = created;
+        this._refreshAddTo();
+        this._renderPlaylistsView();
+        this._showNotice(`Playlist “${name}” created. Use “Add songs” to fill it.`);
+      } catch (err) {
+        console.error("soundtouch-hybrid-card: could not create playlist", err);
+        this._showNotice(err.userMessage || "Could not create the playlist.", true);
+        btn.disabled = false;
+      }
+    });
+    body.appendChild(form);
+
+    if (this._playlistsError) {
+      body.appendChild(this._statusEl(this._playlistsError, true));
+      return;
+    }
+    if (!this._playlists) {
+      body.appendChild(this._statusEl("Loading playlists…"));
+      return;
+    }
+    if (!this._playlists.length) {
+      body.appendChild(this._statusEl("No playlists yet. Create one above."));
+      return;
+    }
+
+    for (const pl of this._playlists) {
+      const editable = pl.is_editable !== false;
+      const row = document.createElement("div");
+      row.className = "res";
+      const main = document.createElement("button");
+      main.type = "button";
+      main.className = "res-main";
+      main.append(this._buildThumb(pl), this._buildTextBlock(pl.name, editable ? "Playlist" : "Playlist · read-only"));
+      main.addEventListener("click", () => this._openPlaylist(pl));
+      row.appendChild(main);
+      if (editable) {
+        const add = document.createElement("button");
+        add.type = "button";
+        add.className = "res-add";
+        add.title = `Add songs to “${pl.name}”`;
+        add.setAttribute("aria-label", add.title);
+        add.innerHTML = PLUS_ICON;
+        add.addEventListener("click", () => this._useAsTarget(pl));
+        row.appendChild(add);
+      }
+      body.appendChild(row);
+    }
+  }
+
+  async _createPlaylist(name) {
+    const created = await this._massJson("music/playlists/create_playlist", { name });
+    await this._loadPlaylists(true);
+    if (created && created.item_id !== undefined && created.item_id !== null) {
+      const found = (this._playlists || []).find((x) => String(x.item_id) === String(created.item_id));
+      return found || created;
+    }
+    return null;
+  }
+
+  async _playlistTracks(pl) {
+    const key = String(pl.item_id);
+    if (this._plTracks.has(key)) return this._plTracks.get(key);
+    const provider = pl.provider || "library";
+    let data;
+    try {
+      data = await this._massJson("music/playlists/playlist_tracks", {
+        item_id: pl.item_id, provider_instance_id_or_domain: provider
+      });
+    } catch (e) {
+      if (e.authError || e.network) throw e;
+      // The name of this argument differs between Music Assistant versions
+      data = await this._massJson("music/playlists/playlist_tracks", {
+        item_id: pl.item_id, provider_instance_or_domain: provider
+      });
+    }
+    const tracks = Array.isArray(data) ? data : data && Array.isArray(data.items) ? data.items : [];
+    this._plTracks.set(key, tracks);
+    return tracks;
+  }
+
+  async _openPlaylist(pl) {
+    this._plView = pl;
+    const seq = ++this._plSeq;
+    const body = this._searchBody;
+    body.replaceChildren();
+
+    const head = document.createElement("div");
+    head.className = "dlg-detail-head";
+    const back = document.createElement("button");
+    back.type = "button";
+    back.className = "dlg-btn";
+    back.textContent = "‹ Playlists";
+    back.addEventListener("click", () => this._renderPlaylistsView());
+    const title = document.createElement("span");
+    title.className = "dlg-detail-title";
+    title.textContent = pl.name;
+    head.append(back, title);
+
+    const actions = document.createElement("div");
+    actions.className = "dlg-detail-actions";
+    if (typeof pl.uri === "string" && pl.uri) {
+      const play = document.createElement("button");
+      play.type = "button";
+      play.className = "dlg-btn";
+      play.textContent = "▶ Play";
+      play.addEventListener("click", () => this._playMedia(pl.uri, "playlist", play));
+      actions.appendChild(play);
+    }
+    if (pl.is_editable !== false) {
+      const add = document.createElement("button");
+      add.type = "button";
+      add.className = "dlg-btn";
+      add.textContent = "+ Add songs";
+      add.addEventListener("click", () => this._useAsTarget(pl));
+      actions.appendChild(add);
+    }
+
+    const list = document.createElement("div");
+    list.className = "dlg-detail-list";
+    list.appendChild(this._statusEl("Loading tracks…"));
+    body.append(head, actions, list);
+
+    try {
+      const tracks = await this._playlistTracks(pl);
+      if (seq !== this._plSeq) return;
+      list.replaceChildren();
+      if (!tracks.length) {
+        list.appendChild(this._statusEl("This playlist is empty."));
+        return;
+      }
+      const group = { type: "track", single: "Track" };
+      for (const tr of tracks) {
+        if (!tr || typeof tr !== "object") continue;
+        const row = document.createElement("div");
+        row.className = "res";
+        const main = document.createElement("button");
+        main.type = "button";
+        main.className = "res-main";
+        main.append(this._buildThumb(tr), this._buildTextBlock(String(tr.name ?? tr.title ?? "Unknown"), itemSubtitle(tr, group)));
+        if (typeof tr.uri === "string" && tr.uri) {
+          main.addEventListener("click", () => this._playMedia(tr.uri, "track", row));
+        } else {
+          main.disabled = true;
+        }
+        row.appendChild(main);
+        list.appendChild(row);
+      }
+    } catch (e) {
+      if (seq !== this._plSeq) return;
+      console.error("soundtouch-hybrid-card: could not load playlist tracks", e);
+      list.replaceChildren(this._statusEl(e.userMessage || "Could not load the tracks of this playlist.", true));
+    }
+  }
+
+  async _addTrackToTarget(uri, btn) {
+    const pl = this._targetPlaylist;
+    if (!pl || typeof uri !== "string" || !uri) return;
+    const key = `${pl.item_id}|${uri}`;
+    if (this._addedKeys.has(key)) return;
+    btn.disabled = true;
+    btn.classList.add("busy");
+    try {
+      await this._massJson("music/playlists/add_playlist_tracks", { db_playlist_id: pl.item_id, uris: [uri] });
+      this._addedKeys.add(key);
+      this._plTracks.delete(String(pl.item_id));
+      btn.classList.remove("busy");
+      btn.classList.add("done");
+      btn.title = `Added to “${pl.name}”`;
+      btn.innerHTML = CHECK_ICON;
+    } catch (e) {
+      console.error("soundtouch-hybrid-card: could not add the song", e);
+      btn.disabled = false;
+      btn.classList.remove("busy");
+      this._showNotice(e.userMessage || "Could not add the song to the playlist.", true);
+    }
   }
 
   async _getMaEntryId() {
@@ -515,15 +907,20 @@ class SoundtouchHybridCard extends HTMLElement {
     if (!this._hass) return;
     const seq = ++this._searchSeq;
     this._searchLastQuery = query;
-    this._setSearchStatus("Searching…");
+    // Only touch the popup content while the search tab is showing. If the
+    // user switched to the playlists tab in the meantime, the result is kept
+    // and shown when they come back.
+    const visible = () => this._tab === "search";
+    if (visible()) this._setSearchStatus("Searching…");
     try {
       const data = await this._searchMedia(query);
       if (seq !== this._searchSeq) return; // a newer search replaced this one
-      this._renderSearchResults(data);
+      this._lastSearchData = data;
+      if (visible()) this._renderSearchResults(data);
     } catch (e) {
       if (seq !== this._searchSeq) return;
       console.error("soundtouch-hybrid-card: search failed", e);
-      this._setSearchStatus(e.userMessage || "Search failed. Check that Music Assistant is running.", true);
+      if (visible()) this._setSearchStatus(e.userMessage || "Search failed. Check that Music Assistant is running.", true);
     }
   }
 
@@ -551,36 +948,33 @@ class SoundtouchHybridCard extends HTMLElement {
       this._searchBody.appendChild(heading);
 
       for (const it of items) {
-        const row = document.createElement("button");
-        row.type = "button";
+        const row = document.createElement("div");
         row.className = "res";
 
-        const thumb = document.createElement("span");
-        thumb.className = "res-thumb";
-        const imgUrl = itemImage(it);
-        if (imgUrl) {
-          const img = document.createElement("img");
-          img.alt = "";
-          img.loading = "lazy";
-          img.addEventListener("error", () => { img.remove(); thumb.innerHTML = NOTE_ICON; });
-          img.src = imgUrl;
-          thumb.appendChild(img);
-        } else {
-          thumb.innerHTML = NOTE_ICON;
+        const main = document.createElement("button");
+        main.type = "button";
+        main.className = "res-main";
+        main.append(
+          this._buildThumb(it),
+          this._buildTextBlock(String(it.name ?? it.title ?? it.uri), itemSubtitle(it, g))
+        );
+        main.addEventListener("click", () => this._playMedia(it.uri, g.type, row));
+        row.appendChild(main);
+
+        // "+" adds a track to the chosen playlist
+        if (g.type === "track" && this._playlistsEnabled() && this._targetPlaylist) {
+          const pl = this._targetPlaylist;
+          const done = this._addedKeys.has(`${pl.item_id}|${it.uri}`);
+          const add = document.createElement("button");
+          add.type = "button";
+          add.className = "res-add" + (done ? " done" : "");
+          add.title = done ? `Added to “${pl.name}”` : `Add to “${pl.name}”`;
+          add.setAttribute("aria-label", add.title);
+          add.innerHTML = done ? CHECK_ICON : PLUS_ICON;
+          add.disabled = done;
+          add.addEventListener("click", () => this._addTrackToTarget(it.uri, add));
+          row.appendChild(add);
         }
-
-        const text = document.createElement("span");
-        text.className = "res-text";
-        const title = document.createElement("span");
-        title.className = "res-title";
-        title.textContent = String(it.name ?? it.title ?? it.uri);
-        const sub = document.createElement("span");
-        sub.className = "res-sub";
-        sub.textContent = itemSubtitle(it, g);
-        text.append(title, sub);
-
-        row.append(thumb, text);
-        row.addEventListener("click", () => this._playMedia(it.uri, g.type, row));
         this._searchBody.appendChild(row);
       }
     }
@@ -588,10 +982,17 @@ class SoundtouchHybridCard extends HTMLElement {
     if (!total) this._setSearchStatus(`No results for “${this._searchLastQuery}”.`);
   }
 
+  // In the search tab the message replaces the results; in the playlist views
+  // it is shown as a notice so the playlist stays on screen.
+  _playbackProblem(message) {
+    if (this._tab === "search") this._setSearchStatus(message, true);
+    else this._showNotice(message, true);
+  }
+
   async _playMedia(uri, mediaType, row) {
     const entityId = this._speakers[this._searchTarget];
     if (!entityId || !this._hass) {
-      this._setSearchStatus("This speaker is not mapped to a Home Assistant entity (see “speakers” in the card configuration).", true);
+      this._playbackProblem("This speaker is not mapped to a Home Assistant entity (see “speakers” in the card configuration).");
       return;
     }
     row.classList.add("busy");
@@ -607,7 +1008,7 @@ class SoundtouchHybridCard extends HTMLElement {
       console.error("soundtouch-hybrid-card: could not start playback", e);
       row.classList.remove("busy");
       const msg = (e && e.message) ? e.message : "Could not start playback.";
-      this._setSearchStatus(`Could not start playback: ${msg}`, true);
+      this._playbackProblem(`Could not start playback: ${msg}`);
     }
   }
 
@@ -1162,6 +1563,14 @@ const SEARCH_ICON = `<svg viewBox="0 0 24 24" fill="currentColor">
   <path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>
 </svg>`;
 
+const PLUS_ICON = `<svg viewBox="0 0 24 24" fill="currentColor">
+  <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>
+</svg>`;
+
+const CHECK_ICON = `<svg viewBox="0 0 24 24" fill="currentColor">
+  <path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>
+</svg>`;
+
 const CLOSE_ICON = `<svg viewBox="0 0 24 24" fill="currentColor">
   <path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/>
 </svg>`;
@@ -1273,8 +1682,17 @@ const CARD_CSS = `
   text-transform: uppercase;
   opacity: 0.6;
 }
+[hidden] { display: none !important; }
 .res {
   width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 10px;
+}
+.res-main {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -1287,7 +1705,83 @@ const CARD_CSS = `
   text-align: left;
   cursor: pointer;
 }
-.res:hover, .res:focus-visible { background: var(--secondary-background-color, rgba(128,128,128,0.15)); outline: none; }
+.res-main:disabled { cursor: default; opacity: 0.8; }
+.res:hover, .res:focus-within { background: var(--secondary-background-color, rgba(128,128,128,0.15)); outline: none; }
+.res-add {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  margin-right: 4px;
+  border-radius: 50%;
+  border: 1px solid var(--divider-color, rgba(128,128,128,0.4));
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.res-add svg { width: 22px; height: 22px; }
+.res-add.busy { opacity: 0.5; }
+.res-add.done { color: var(--accent-color, #2ecc71); border-color: transparent; cursor: default; }
+.dlg-head-title { flex: 1; font-weight: 700; font-size: 1.05rem; padding-left: 6px; }
+.dlg-tabs { display: flex; gap: 6px; padding: 8px 12px 0; }
+.dlg-tab {
+  flex: 1;
+  min-height: 40px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--divider-color, rgba(128,128,128,0.4));
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+.dlg-tab.active { background: var(--accent-color, #2ecc71); color: #000; border-color: transparent; font-weight: 700; }
+.dlg-addto { display: flex; align-items: center; gap: 8px; padding: 8px 16px 0; font-size: 0.8rem; }
+.dlg-addto label { opacity: 0.7; white-space: nowrap; }
+.dlg-addto-select, .dlg-create-input {
+  flex: 1;
+  min-width: 0;
+  box-sizing: border-box;
+  font-size: 16px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--divider-color, rgba(128,128,128,0.4));
+  background: var(--secondary-background-color, rgba(128,128,128,0.12));
+  color: inherit;
+}
+.dlg-notice {
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 0.8rem;
+  background: rgba(46, 204, 113, 0.15);
+  border: 1px solid rgba(46, 204, 113, 0.4);
+}
+.dlg-notice.error {
+  background: rgba(231, 76, 60, 0.12);
+  border-color: rgba(231, 76, 60, 0.45);
+  color: var(--error-color, #e74c3c);
+}
+.dlg-create { display: flex; gap: 8px; padding: 8px 4px 4px; }
+.dlg-btn {
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--divider-color, rgba(128,128,128,0.4));
+  background: var(--secondary-background-color, rgba(128,128,128,0.12));
+  color: inherit;
+  font: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dlg-btn:disabled { opacity: 0.5; cursor: default; }
+.dlg-detail-head { display: flex; align-items: center; gap: 8px; padding: 6px 4px; }
+.dlg-detail-title { flex: 1; min-width: 0; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dlg-detail-actions { display: flex; gap: 8px; padding: 0 4px 6px; }
 .res.busy { opacity: 0.5; pointer-events: none; }
 .res-thumb {
   width: 48px;
